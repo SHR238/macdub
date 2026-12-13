@@ -23,6 +23,13 @@ public struct Segment: Identifiable, Equatable, Sendable {
     public var author: String?
     /// Live translation: when the speaker went quiet after the sentence.
     public var speechEndedAt: Date?
+    /// Pipeline trace: first sound of the speech burst this sentence came from (nil for
+    /// sentences after the first of a burst — their first sound cannot be pinned down).
+    public var speechStartedAt: Date?
+    /// Pipeline trace: when the sentence was sent to the translation engine.
+    public var mtRequestedAt: Date?
+    /// Pipeline trace: when the voice finished speaking the whole sentence (last clause done).
+    public var speechDoneAt: Date?
 
     public init(original: String, translated: String? = nil, recognizedAt: Date = Date()) {
         self.original = original

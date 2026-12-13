@@ -67,6 +67,8 @@ final class Settings: ObservableObject {
     @Published var hideDockIcon: Bool { didSet { defaults.set(hideDockIcon, forKey: "hideDockIcon") } }
     /// Start dubbing by itself as soon as the selected app starts playing audio.
     @Published var autoStartWhenAudio: Bool { didSet { defaults.set(autoStartWhenAudio, forKey: "autoStartWhenAudio") } }
+    /// Debug: write one raw-timestamp line per sentence to ~/.macdub/pipeline-trace.jsonl.
+    @Published var pipelineTrace: Bool { didSet { defaults.set(pipelineTrace, forKey: "pipelineTrace") } }
 
     var usesProcessTap: Bool { captureEngine == "tap" }
 
@@ -111,6 +113,7 @@ final class Settings: ObservableObject {
         mcpHTTPPort = defaults.object(forKey: "mcpHTTPPort") as? Int ?? 8765
         hideDockIcon = defaults.object(forKey: "hideDockIcon") as? Bool ?? false
         autoStartWhenAudio = defaults.object(forKey: "autoStartWhenAudio") as? Bool ?? false
+        pipelineTrace = defaults.object(forKey: "pipelineTrace") as? Bool ?? false
     }
 
     var sourceLocale: Locale { Locale(identifier: sourceLocaleID) }

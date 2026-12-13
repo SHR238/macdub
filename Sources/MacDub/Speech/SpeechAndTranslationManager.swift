@@ -64,6 +64,9 @@ final class SpeechAndTranslationManager: NSObject, @unchecked Sendable {
     private var lastSoundAt = Date()
     private let soundLock = NSLock()
     private let soundThreshold: Float = 0.01  // ≈ −40 dBFS
+    /// Pipeline trace: start of the current speech burst (quiet → loud transition); only the
+    /// first sentence of a burst gets it. Written from the capture thread, read on `queue`.
+    private var burstStartedAt: Date?
     /// A pause in *text* is not a pause in speech: SpeechAnalyzer reports in bursts every few
     /// seconds, and SFSpeechRecognizer stalls for a second or more while people keep talking
     /// (rotating then lost the words being said). A silence cut also needs quiet *audio*, or
@@ -264,6 +267,7 @@ final class SpeechAndTranslationManager: NSObject, @unchecked Sendable {
             let now = Date()
             soundLock.lock()
             if peak > soundThreshold {
+                if quietSince != nil { burstStartedAt = now }   // quiet → loud: new burst
                 lastSoundAt = now
                 if let since = quietSince, now.timeIntervalSince(since) >= pauseLength { lastPauseEnd = now }
                 quietSince = nil
@@ -388,6 +392,12 @@ final class SpeechAndTranslationManager: NSObject, @unchecked Sendable {
 
     private func send(_ text: String) {
         var segment = Segment(original: text)
+        // Trace ①: first sound of the burst this sentence came from (first sentence of a
+        // burst only — the next sentence of the same burst gets nil).
+        soundLock.lock()
+        segment.speechStartedAt = burstStartedAt
+        burstStartedAt = nil
+        soundLock.unlock()
         Log.speech.info("Segment: \(text, privacy: .public)")
         onSegmentRecognized?(segment)
         guard translatesSegments else { return }
@@ -395,6 +405,7 @@ final class SpeechAndTranslationManager: NSObject, @unchecked Sendable {
         let segmentID = segment.id
         Task { [weak self, translator, queue] in
             do {
+                segment.mtRequestedAt = Date()   // Trace ③: sentence handed to the translator
                 let translated = try await translator.translate(text) { clause in
                     queue.async { self?.onSegmentClause?(segmentID, clause) }
                 }

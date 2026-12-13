@@ -36,6 +36,9 @@ final class VoiceSynthesisManager: NSObject {
     var onSpeaking: ((String?) -> Void)?
     /// The segment whose utterance just started playing. Called on the main thread.
     var onSegmentStarted: ((UUID) -> Void)?
+    /// The last utterance/chunk of a segment left the queue (whole sentence spoken or skipped).
+    /// Called on the main thread. Pipeline trace ⑤.
+    var onSegmentFinished: ((UUID) -> Void)?
     /// The word (character range of the spoken text) about to be pronounced, per segment.
     /// `nil` range when the utterance ends. Called on the main thread.
     var onWordRange: ((UUID, NSRange?) -> Void)?
@@ -58,6 +61,8 @@ final class VoiceSynthesisManager: NSObject {
     private var mlxQueue: [MLXJob] = []
     /// The serial worker is busy (synthesizing or playing); the head job left `mlxQueue`.
     private var mlxPlaying = false
+    /// Segment of the MLX job currently synthesizing/playing.
+    private var mlxCurrentID: UUID?
     private var mlxPlayer: AVAudioPlayer?
     /// Model id from the server's /v1/models (the full local path it was started with).
     private var mlxModelID: String?
@@ -257,6 +262,7 @@ final class VoiceSynthesisManager: NSObject {
         }
         let job = mlxQueue.removeFirst()
         mlxPlaying = true
+        mlxCurrentID = job.segmentID
         notifyBacklog()
 
         var request = URLRequest(url: Self.mlxServerURL.appendingPathComponent("v1/audio/speech"))
@@ -298,9 +304,14 @@ final class VoiceSynthesisManager: NSObject {
     }
 
     private func mlxDidFinish() {
+        let finishedID = mlxCurrentID
         mlxPlayer?.stop()
         mlxPlayer = nil
         mlxPlaying = false
+        mlxCurrentID = nil
+        if let finishedID, !mlxQueue.contains(where: { $0.segmentID == finishedID }) {
+            DispatchQueue.main.async { self.onSegmentFinished?(finishedID) }
+        }
         if mlxQueue.isEmpty {
             onSpeaking?(nil)
         } else {
@@ -346,8 +357,12 @@ extension VoiceSynthesisManager: AVSpeechSynthesizerDelegate {
     }
 
     private func dequeue(_ utterance: AVSpeechUtterance) {
+        let doneID = segmentIDs[ObjectIdentifier(utterance)]
         queued.removeAll { $0 === utterance }
         segmentIDs[ObjectIdentifier(utterance)] = nil
+        if let doneID, !queued.contains(where: { segmentIDs[ObjectIdentifier($0)] == doneID }) {
+            DispatchQueue.main.async { self.onSegmentFinished?(doneID) }
+        }
         notifyBacklog()
         if queued.isEmpty {
             DispatchQueue.main.async { self.onSpeaking?(nil) }

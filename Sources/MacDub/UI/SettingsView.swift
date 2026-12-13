@@ -271,6 +271,11 @@ private struct SpeechSettingsTab: View {
                 }
                 Text("Languages are chosen on the Dubbing screen.").font(.caption).foregroundStyle(.secondary)
             }
+            Section("Debug") {
+                Toggle("Pipeline timing trace", isOn: settings.binding(\.pipelineTrace))
+                Text("Writes one line per sentence with five timestamps (first sound, ASR final, sent to translation, first TTS audio, speech done) to ~/.macdub/pipeline-trace.jsonl. Raw timestamps only, no statistics.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
         }
         .formStyle(.grouped)
     }

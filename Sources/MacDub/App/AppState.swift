@@ -1047,6 +1047,7 @@ final class AppState: ObservableObject {
         while segments.contains(where: { $0.translated == nil && !$0.failed }), Date() < deadline {
             try? await Task.sleep(for: .milliseconds(150))
         }
+        traceFlushAll()
         let audioURL: URL? = await withCheckedContinuation { continuation in
             recorder.finish { continuation.resume(returning: $0) }
         }
@@ -1100,6 +1101,7 @@ final class AppState: ObservableObject {
                 if let pause = self.dubLastPause, Date().timeIntervalSince(pause) < 3 { segment.speechEndedAt = pause }
                 self.segments.append(segment)
                 if self.segments.count > self.maxSegments { self.segments.removeFirst(self.segments.count - self.maxSegments) }
+                self.traceRecord(segment)
             }
         }
         speech.onSegmentClause = { [weak self] segmentID, clause in
@@ -1135,6 +1137,7 @@ final class AppState: ObservableObject {
                     self.voice.speak(text, segmentID: segment.id)
                 }
                 self.cascadeSpokenIDs.remove(segment.id)
+                self.traceRecord(segment)
             }
         }
         speech.onFatalError = { [weak self] error in
@@ -1152,8 +1155,16 @@ final class AppState: ObservableObject {
         }
         voice.onSegmentStarted = { [weak self] id in
             guard let self, let i = self.segments.firstIndex(where: { $0.id == id }) else { return }
-            self.segments[i].spokenAt = Date()
+            if self.segments[i].spokenAt == nil {   // trace ④: first audio, not every clause
+                self.segments[i].spokenAt = Date()
+                self.traceRecord(self.segments[i])
+            }
             self.recomputeLatency()
+        }
+        voice.onSegmentFinished = { [weak self] id in
+            guard let self, let i = self.segments.firstIndex(where: { $0.id == id }) else { return }
+            self.segments[i].speechDoneAt = Date()   // trace ⑤
+            self.traceRecord(self.segments[i])
         }
         voice.onWordRange = { [weak self] id, range in
             guard let self else { return }
@@ -1190,6 +1201,82 @@ final class AppState: ObservableObject {
         stats.lastSpoken = recent.last?.speechLatency ?? 0
         latency = stats
         Log.voice.info("Latency: spoken after \(String(format: "%.2f", stats.lastSpoken), privacy: .public) s (mean \(String(format: "%.2f", stats.spoken), privacy: .public) s, translation \(String(format: "%.2f", stats.translation), privacy: .public) s)")
+    }
+
+    // MARK: Pipeline trace (raw per-sentence timestamps, no statistics)
+
+    /// Sentences whose trace line is still incomplete, in order. A line goes out when its
+    /// sentence is fully spoken (⑤), failed/skipped (never spoken), or superseded by two
+    /// newer sentences; the rest is flushed at stop.
+    private var tracePending: [Segment] = []
+    private static let traceFileURL = MacDubPaths.dataDirectory.appendingPathComponent("pipeline-trace.jsonl")
+    private static let traceDateFormatter: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+
+    /// Merge a segment's current timestamps into the trace; writes only when enabled.
+    private func traceRecord(_ segment: Segment) {
+        guard settings.pipelineTrace else { return }
+        if let i = tracePending.firstIndex(where: { $0.id == segment.id }) {
+            tracePending[i] = segment
+        } else {
+            tracePending.append(segment)
+        }
+        var out = tracePending.filter { $0.speechDoneAt != nil || $0.failed || $0.skipped }
+        tracePending.removeAll { $0.speechDoneAt != nil || $0.failed || $0.skipped }
+        if tracePending.count > 2 {   // stale incompletes: write what we have
+            out.append(contentsOf: tracePending.dropLast(2))
+            tracePending.removeFirst(tracePending.count - 2)
+        }
+        for line in out { writeTraceLine(line) }
+    }
+
+    /// Writes whatever is still pending (stop): sentences whose speech never happened get nulls.
+    private func traceFlushAll() {
+        for line in tracePending { writeTraceLine(line) }
+        tracePending.removeAll()
+    }
+
+    /// One JSON line: five timestamps as they happened, nothing computed.
+    private static func traceISO(_ date: Date?) -> Any {
+        date.map { traceDateFormatter.string(from: $0) } ?? NSNull()
+    }
+
+    private func writeTraceLine(_ segment: Segment) {
+        let asrEngine: Any = activeRecognitionEngine ?? NSNull()
+        let translatedText: Any = segment.translated ?? NSNull()
+        let line: [String: Any] = [
+            "id": segment.id.uuidString,
+            "original": segment.original,
+            "translated": translatedText,
+            "engines": [
+                "asr": asrEngine,
+                "mt": settings.translationEngine,
+                "tts": settings.ttsEngine,
+            ],
+            "asr_first_sound": Self.traceISO(segment.speechStartedAt),
+            "asr_final": Self.traceISO(segment.recognizedAt),
+            "mt_sent": Self.traceISO(segment.mtRequestedAt),
+            "tts_first_audio": Self.traceISO(segment.spokenAt),
+            "tts_done": Self.traceISO(segment.speechDoneAt),
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: line) else { return }
+        let url = Self.traceFileURL
+        do {
+            if !FileManager.default.fileExists(atPath: url.path) {
+                try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try Data().write(to: url)
+            }
+            let handle = try FileHandle(forWritingTo: url)
+            try handle.seekToEnd()
+            try handle.write(contentsOf: data)
+            try handle.write(contentsOf: Data("\n".utf8))
+            try handle.close()
+        } catch {
+            Log.app.error("trace write failed: \(error.localizedDescription, privacy: .public)")
+        }
     }
 
     /// Original-audio level under the dub (process tap engine only).

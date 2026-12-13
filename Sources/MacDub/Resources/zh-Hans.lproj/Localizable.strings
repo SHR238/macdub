@@ -253,6 +253,9 @@
 "Automation" = "自动化";
 "Recognition" = "识别";
 "Languages are chosen on the Dubbing screen." = "语言在\"配音\"页面选择。";
+"Debug" = "调试";
+"Pipeline timing trace" = "管线时间点记录";
+"Writes one line per sentence with five timestamps (first sound, ASR final, sent to translation, first TTS audio, speech done) to ~/.macdub/pipeline-trace.jsonl. Raw timestamps only, no statistics." = "每句一行，记录五个时间点（首音、识别定稿、送翻译、TTS 首音、朗读完成）到 ~/.macdub/pipeline-trace.jsonl。仅原始时间戳，不做任何统计。";
 "Qwen3-ASR · local server (experimental)" = "Qwen3-ASR · 本地服务（实验性）";
 "Voice engine" = "语音引擎";
 "System voices" = "系统语音";
