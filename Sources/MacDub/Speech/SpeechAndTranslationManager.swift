@@ -15,6 +15,8 @@ final class SpeechAndTranslationManager: NSObject, @unchecked Sendable {
     var onPartial: ((String) -> Void)?
     var onSegmentRecognized: ((Segment) -> Void)?
     var onSegmentTranslated: ((Segment) -> Void)?
+    /// Cascade: one translated clause of a segment, ready to speak before the sentence finishes.
+    var onSegmentClause: ((_ segmentID: UUID, _ clause: String) -> Void)?
     var onFatalError: ((Error) -> Void)?
     /// Every cumulative transcript the engine reports, before segmentation (benchmark/debugging).
     var onRawTranscript: ((_ text: String, _ isFinal: Bool) -> Void)?
@@ -390,9 +392,12 @@ final class SpeechAndTranslationManager: NSObject, @unchecked Sendable {
         onSegmentRecognized?(segment)
         guard translatesSegments else { return }
 
+        let segmentID = segment.id
         Task { [weak self, translator, queue] in
             do {
-                let translated = try await translator.translate(text)
+                let translated = try await translator.translate(text) { clause in
+                    queue.async { self?.onSegmentClause?(segmentID, clause) }
+                }
                 segment.translated = translated
                 segment.translatedAt = Date()
             } catch {

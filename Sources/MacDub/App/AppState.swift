@@ -1057,6 +1057,10 @@ final class AppState: ObservableObject {
 
     // MARK: Wiring
 
+    /// Segments whose clauses were already spoken through the cascade (Hy-MT3 streaming); their
+    /// full sentence is not spoken again in `onSegmentTranslated`.
+    private var cascadeSpokenIDs: Set<UUID> = []
+
     private func wireCallbacks() {
         let levelSink: (Float) -> Void = { [weak self] level in
             Task { @MainActor [weak self] in
@@ -1098,6 +1102,14 @@ final class AppState: ObservableObject {
                 if self.segments.count > self.maxSegments { self.segments.removeFirst(self.segments.count - self.maxSegments) }
             }
         }
+        speech.onSegmentClause = { [weak self] segmentID, clause in
+            Task { @MainActor [weak self] in
+                guard let self, self.phase == .running, self.settings.speakTranslation else { return }
+                self.cascadeSpokenIDs.insert(segmentID)
+                self.applyVoiceSettings()
+                self.voice.speak(clause, segmentID: segmentID)
+            }
+        }
         speech.onSegmentTranslated = { [weak self] segment in
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -1117,10 +1129,12 @@ final class AppState: ObservableObject {
                 if let t = segment.translationLatency {
                     Log.speech.info("Latency: translated in \(String(format: "%.2f", t), privacy: .public) s")
                 }
-                if shouldSpeak, !segment.skipped, let text = segment.translated {
+                if shouldSpeak, !segment.skipped, let text = segment.translated,
+                   !self.cascadeSpokenIDs.contains(segment.id) {
                     self.applyVoiceSettings()
                     self.voice.speak(text, segmentID: segment.id)
                 }
+                self.cascadeSpokenIDs.remove(segment.id)
             }
         }
         speech.onFatalError = { [weak self] error in

@@ -313,6 +313,8 @@ final class SFSpeechEngine: RecognitionEngine {
 final class RemoteASREngine: RecognitionEngine {
     var onTranscript: ((String, Bool) -> Void)?
     var onRunEnded: ((Error?) -> Void)?
+    /// Never called: the batch engine reports finished text only.
+    var onVolatile: ((String) -> Void)?
     let needsPeriodicRestart = false
     let tailIsVolatile = false
 
@@ -324,11 +326,31 @@ final class RemoteASREngine: RecognitionEngine {
     /// The WAV being written for the current chunk (Float32 in, 16-bit PCM on disk).
     private var file: AVAudioFile?
     private var framesWritten: AVAudioFramePosition = 0
+    /// Sample rate of the WAV being written (set when it is opened).
+    private var sampleRate: Double = 0
     private var language = "en"
     /// Closed chunks waiting for the serial uploader, oldest first.
-    private var uploadURLs: [URL] = []
+    private var uploadURLs: [(url: URL, seconds: Double)] = []
     private var uploading = false
     private var stopped = false
+    /// Transcripts of recent chunks (oldest first), sent back as the server's `prompt` so the
+    /// model disambiguates with what was said before. Keeps roughly the last 60 s.
+    private var contextChunks: [(seconds: Double, text: String)] = []
+
+    /// Previous transcript text covering ~`contextWindowSeconds`, for the next request's prompt.
+    private static let contextWindowSeconds: TimeInterval = 60
+
+    private func asrContextPrompt() -> String {
+        // Callers hold `lock`.
+        var total = contextChunks.reduce(0.0) { $0 + $1.seconds }
+        var start = contextChunks.startIndex
+        while total > Self.contextWindowSeconds, start < contextChunks.endIndex - 1 {
+            total -= contextChunks[start].seconds
+            start += 1
+        }
+        let prompt = contextChunks[start...].map(\.text).joined(separator: " ")
+        return prompt.count > 2000 ? String(prompt.suffix(2000)) : prompt
+    }
 
     func start(locale: Locale) throws {
         lock.lock()
@@ -367,7 +389,7 @@ final class RemoteASREngine: RecognitionEngine {
         lock.lock()
         stopped = true
         closeFile()
-        for url in uploadURLs { try? FileManager.default.removeItem(at: url) }
+        for pending in uploadURLs { try? FileManager.default.removeItem(at: pending.url) }
         uploadURLs.removeAll()
         lock.unlock()
     }
@@ -408,7 +430,10 @@ final class RemoteASREngine: RecognitionEngine {
 
     private func closeFile() {
         // Callers hold `lock`. The URL joins the queue; the file handle is released.
-        if let url = fileURL { uploadURLs.append(url) }
+        if let url = fileURL {
+            let seconds = sampleRate > 0 ? Double(framesWritten) / sampleRate : 0
+            uploadURLs.append((url, seconds))
+        }
         file = nil
         fileURL = nil
     }
@@ -416,10 +441,11 @@ final class RemoteASREngine: RecognitionEngine {
     /// One chunk in flight at a time, oldest first, so transcripts stay in speech order.
     private func pumpUploads() {
         lock.lock()
-        guard !uploading, let url = uploadURLs.first, !stopped else { lock.unlock(); return }
+        guard !uploading, !stopped, let chunk = uploadURLs.first else { lock.unlock(); return }
         uploading = true
         uploadURLs.removeFirst()
         let lang = language
+        let contextPrompt = asrContextPrompt()
         lock.unlock()
 
         var request = URLRequest(url: Self.serverURL.appendingPathComponent("v1/audio/transcriptions"))
@@ -427,7 +453,7 @@ final class RemoteASREngine: RecognitionEngine {
         request.timeoutInterval = 15
         let boundary = "macdub-\(UUID().uuidString)"
         request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
-        request.httpBody = multipartBody(boundary: boundary, wav: url, language: lang)
+        request.httpBody = multipartBody(boundary: boundary, wav: chunk.url, language: lang, prompt: contextPrompt)
 
         URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
             var text: String?
@@ -440,10 +466,13 @@ final class RemoteASREngine: RecognitionEngine {
             } else if text == nil {
                 Log.speech.error("ASR unexpected response: HTTP \((response as? HTTPURLResponse)?.statusCode ?? 0, privacy: .public)")
             }
-            try? FileManager.default.removeItem(at: url)
+            try? FileManager.default.removeItem(at: chunk.url)
 
             if let text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 self?.onTranscript?(text, true)
+                self?.lock.lock()
+                self?.contextChunks.append((chunk.seconds, text))
+                self?.lock.unlock()
             }
             guard let self else { return }
             self.lock.lock()
@@ -454,7 +483,7 @@ final class RemoteASREngine: RecognitionEngine {
         }.resume()
     }
 
-    private func multipartBody(boundary: String, wav url: URL, language lang: String) -> Data {
+    private func multipartBody(boundary: String, wav url: URL, language lang: String, prompt: String) -> Data {
         let wavData = (try? Data(contentsOf: url)) ?? Data()
         var body = Data()
         let head = "--\(boundary)\r\nContent-Disposition: form-data; name=\"file\"; filename=\"\(url.lastPathComponent)\"\r\nContent-Type: audio/wav\r\n\r\n".data(using: .utf8)!
@@ -466,6 +495,9 @@ final class RemoteASREngine: RecognitionEngine {
         body.append("\r\n".data(using: .utf8)!)
         body.append(modelPart)
         body.append(languagePart)
+        if !prompt.isEmpty {
+            body.append("--\(boundary)\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\n\(prompt)\r\n".data(using: .utf8)!)
+        }
         body.append(closing)
         return body
     }

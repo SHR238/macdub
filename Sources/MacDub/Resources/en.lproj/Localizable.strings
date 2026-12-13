@@ -257,7 +257,7 @@
 "Voice engine" = "Voice engine";
 "System voices" = "System voices";
 "Qwen3-TTS · local" = "Qwen3-TTS · local";
-"Qwen3-TTS needs the mlx-audio server on port 8642 (voice: Chelsie). Word highlighting and the catch-up speed-up don't apply to it." = "Qwen3-TTS needs the mlx-audio server on port 8642 (voice: Chelsie). Word highlighting and the catch-up speed-up don't apply to it.";
+"Qwen3-TTS needs the mlx-audio server on port 8642 (voice: serena). Word highlighting and the catch-up speed-up don't apply to it." = "Qwen3-TTS needs the mlx-audio server on port 8642 (voice: serena). Word highlighting and the catch-up speed-up don't apply to it.";
 "Translation engine" = "Translation engine";
 "Apple · built-in" = "Apple · built-in";
 "Hy-MT3 · local (Ollama)" = "Hy-MT3 · local (Ollama)";

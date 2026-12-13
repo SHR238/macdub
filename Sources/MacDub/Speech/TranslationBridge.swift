@@ -59,8 +59,8 @@ final class TranslationBridge: ObservableObject {
         configuration?.invalidate()
     }
 
-    func translate(_ text: String) async throws -> String {
-        if engine == .hymt3 { return try await translateWithHyMT3(text) }
+    func translate(_ text: String, onClause: ((String) -> Void)? = nil) async throws -> String {
+        if engine == .hymt3 { return try await translateWithHyMT3(text, onClause: onClause) }
         if case .unavailable(let msg) = status { throw MacDubError.translationFailed(msg) }
         return try await withCheckedThrowingContinuation { cont in
             enqueue(Job(text: text) { cont.resume(with: $0) })
@@ -105,38 +105,75 @@ final class TranslationBridge: ObservableObject {
     }
 
     /// Prompt + glossary lines, as sent to the model ("术语表" block omitted when the file is empty).
-    private func hyMT3SystemPrompt() -> String {
+    private func hyMT3SystemPrompt(previous: String?) -> String {
         let prompt = (try? String(contentsOf: Self.hyMT3SystemPromptURL, encoding: .utf8))?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? Self.defaultHyMT3SystemPrompt
-        guard let glossary = (try? String(contentsOf: Self.hyMT3GlossaryURL, encoding: .utf8))?
-            .trimmingCharacters(in: .whitespacesAndNewlines), !glossary.isEmpty else { return prompt }
-        return prompt + "\n\n术语表（必须遵守）：\n" + glossary
+        var system = prompt
+        if let glossary = (try? String(contentsOf: Self.hyMT3GlossaryURL, encoding: .utf8))?
+            .trimmingCharacters(in: .whitespacesAndNewlines), !glossary.isEmpty {
+            system += "\n\n术语表（必须遵守）：\n" + glossary
+        }
+        // Previous source sentence as disambiguation context (verified not to pollute the output).
+        if let previous, !previous.isEmpty {
+            system += "\n\n上一句原文（仅供消歧，不要翻译它）：" + previous
+        }
+        return system
     }
 
-    private func translateWithHyMT3(_ text: String) async throws -> String {
+    /// Source text of the previous translated sentence, for disambiguation context.
+    private var hyMT3PreviousSource: String?
+
+    private func translateWithHyMT3(_ text: String, onClause: ((String) -> Void)?) async throws -> String {
         var request = URLRequest(url: LocalLLM.ollamaBase.appendingPathComponent("api/generate"))
         request.httpMethod = "POST"
         request.timeoutInterval = 15
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         let body: [String: Any] = [
             "model": "hy-mt3",
-            "system": hyMT3SystemPrompt(),
+            "system": hyMT3SystemPrompt(previous: hyMT3PreviousSource),
             "prompt": text,
-            "stream": false,
+            // Stream so clauses can go out (cascade TTS) while the rest is still generating.
+            "stream": true,
             // keep_alive -1 keeps the model resident; num_ctx bounds the KV cache (GGUF default is 128K).
             "keep_alive": -1,
             "options": ["num_ctx": 4096],
         ]
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (bytes, response) = try await URLSession.shared.bytes(for: request)
         if let http = response as? HTTPURLResponse, http.statusCode != 200 {
             throw MacDubError.translationFailed("Ollama HTTP \(http.statusCode)")
         }
-        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let translated = (json["response"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !translated.isEmpty else {
-            throw MacDubError.translationFailed(String(data: data, encoding: .utf8) ?? "unexpected Ollama response")
+
+        // NDJSON: one {"response": "..."} per generated piece. Cut a clause at Chinese/ASCII
+        // punctuation, or after 30 characters of unpunctuated text, and hand it to `onClause`.
+        let terminators: Set<Character> = ["，", "。", "！", "？", "；", "：", "、", "…", ",", ".", "!", "?", ";", ":"]
+        var full = ""
+        var clauseBuffer = ""
+        for try await line in bytes.lines {
+            guard let data = line.data(using: .utf8),
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let piece = json["response"] as? String else { continue }
+            full += piece
+            clauseBuffer += piece
+            while let end = clauseBuffer.firstIndex(where: { terminators.contains($0) }) {
+                let cut = clauseBuffer.index(after: end)
+                let clause = String(clauseBuffer[..<cut]).trimmingCharacters(in: .whitespacesAndNewlines)
+                clauseBuffer = String(clauseBuffer[cut...])
+                if !clause.isEmpty { onClause?(clause) }
+            }
+            if clauseBuffer.count >= 30 {
+                onClause?(clauseBuffer)
+                clauseBuffer = ""
+            }
         }
+        let rest = clauseBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !rest.isEmpty { onClause?(rest) }
+
+        let translated = full.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !translated.isEmpty else {
+            throw MacDubError.translationFailed("empty Hy-MT3 response")
+        }
+        hyMT3PreviousSource = text
         return translated
     }
 

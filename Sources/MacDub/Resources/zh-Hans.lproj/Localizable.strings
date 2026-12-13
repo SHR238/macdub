@@ -257,7 +257,7 @@
 "Voice engine" = "语音引擎";
 "System voices" = "系统语音";
 "Qwen3-TTS · local" = "Qwen3-TTS · 本地";
-"Qwen3-TTS needs the mlx-audio server on port 8642 (voice: Chelsie). Word highlighting and the catch-up speed-up don't apply to it." = "Qwen3-TTS 需要本机 mlx-audio 服务（端口 8642，音色 Chelsie）。逐字高亮与追赶加速不适用于该引擎。";
+"Qwen3-TTS needs the mlx-audio server on port 8642 (voice: serena). Word highlighting and the catch-up speed-up don't apply to it." = "Qwen3-TTS 需要本机 mlx-audio 服务（端口 8642，音色 serena）。逐字高亮与追赶加速不适用于该引擎。";
 "Translation engine" = "翻译引擎";
 "Apple · built-in" = "Apple · 系统内置";
 "Hy-MT3 · local (Ollama)" = "Hy-MT3 · 本地（Ollama）";

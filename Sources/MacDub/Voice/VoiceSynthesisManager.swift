@@ -47,8 +47,9 @@ final class VoiceSynthesisManager: NSObject {
     // MARK: MLX (local Qwen3-TTS server)
 
     static let mlxServerURL = URL(string: "http://127.0.0.1:8642")!
-    /// Qwen3-TTS CustomVoice preset used for every sentence.
-    static let mlxVoice = "Chelsie"
+    /// Qwen3-TTS CustomVoice preset used for every sentence (the streaming path validates the
+    /// name against the model's speaker list).
+    static let mlxVoice = "serena"
     /// One sentence waiting for (or being) synthesized/played on the MLX path.
     private struct MLXJob {
         let text: String
