@@ -56,6 +56,7 @@ enum RecognitionEngineKind: String, CaseIterable, Identifiable {
     case auto      // analyzer when the OS offers it, else legacy
     case legacy    // SFSpeechRecognizer, macOS 15+
     case analyzer  // SpeechAnalyzer / SpeechTranscriber, macOS 26+
+    case llama     // local Qwen3-ASR through llama-server (:8812), batch per chunk
 
     var id: String { rawValue }
 
@@ -76,7 +77,7 @@ enum RecognitionEngineKind: String, CaseIterable, Identifiable {
 
     /// Choices shown in the UI: on macOS 15 only "auto" and "legacy" make sense.
     static var available: [RecognitionEngineKind] {
-        analyzerSupported ? [.auto, .analyzer, .legacy] : [.auto, .legacy]
+        analyzerSupported ? [.auto, .analyzer, .legacy, .llama] : [.auto, .legacy, .llama]
     }
 
     /// The concrete engine `auto` resolves to on this machine.
@@ -85,6 +86,7 @@ enum RecognitionEngineKind: String, CaseIterable, Identifiable {
         case .auto: return Self.analyzerSupported ? .analyzer : .legacy
         case .analyzer: return Self.analyzerSupported ? .analyzer : .legacy
         case .legacy: return .legacy
+        case .llama: return .llama
         }
     }
 
@@ -95,6 +97,7 @@ enum RecognitionEngineKind: String, CaseIterable, Identifiable {
             : L("Automatic · SFSpeechRecognizer (SpeechAnalyzer needs macOS 26)")
         case .legacy: return "SFSpeechRecognizer"
         case .analyzer: return "SpeechAnalyzer · macOS 26 (experimental)"
+        case .llama: return L("Qwen3-ASR · local server (experimental)")
         }
     }
 }
@@ -296,5 +299,174 @@ final class SFSpeechEngine: RecognitionEngine {
         request = nil
         recognizer = nil
         lock.unlock()
+    }
+}
+
+// MARK: - Remote ASR engine (llama-server / Qwen3-ASR)
+
+/// Recognition through the local llama-server on :8812. Batch, not streaming: captured buffers
+/// accumulate into a WAV file; the manager's signals close a chunk (`finalizeAtPause`,
+/// `restart`) and the engine also closes one when audio exceeds `maxChunkSeconds`. Each closed
+/// chunk is transcribed in one POST and reported through `onTranscript(_, isFinal: true)`, so
+/// the manager treats it as a finished run and rotates. Uploads run serially to keep chunks in
+/// order; there are no partial results (`onVolatile` is never called).
+final class RemoteASREngine: RecognitionEngine {
+    var onTranscript: ((String, Bool) -> Void)?
+    var onRunEnded: ((Error?) -> Void)?
+    let needsPeriodicRestart = false
+    let tailIsVolatile = false
+
+    static let serverURL = URL(string: "http://127.0.0.1:8812")!
+    /// Hard cap on a chunk's audio: longer and it is transcribed right away.
+    static let maxChunkSeconds: TimeInterval = 10
+
+    private let lock = NSLock()
+    /// The WAV being written for the current chunk (Float32 in, 16-bit PCM on disk).
+    private var file: AVAudioFile?
+    private var framesWritten: AVAudioFramePosition = 0
+    private var language = "en"
+    /// Closed chunks waiting for the serial uploader, oldest first.
+    private var uploadURLs: [URL] = []
+    private var uploading = false
+    private var stopped = false
+
+    func start(locale: Locale) throws {
+        lock.lock()
+        stopped = false
+        language = String(locale.identifier.prefix(2))
+        lock.unlock()
+    }
+
+    func append(_ buffer: AVAudioPCMBuffer) {
+        lock.lock()
+        if stopped { lock.unlock(); return }
+        let capped = sampleRate > 0 && Double(framesWritten) / sampleRate >= Self.maxChunkSeconds
+        if capped { closeFile() }
+        if file == nil { openFile(sampleRate: buffer.format.sampleRate) }
+        do {
+            try file?.write(from: buffer)   // converts to the file's 16-bit PCM
+            framesWritten += AVAudioFramePosition(buffer.frameLength)
+        } catch {
+            Log.speech.error("ASR chunk write failed: \(error.localizedDescription, privacy: .public)")
+        }
+        lock.unlock()
+        if capped { pumpUploads() }
+    }
+
+    /// The speaker paused: close and transcribe what was said so far.
+    func finalizeAtPause() {
+        flush()
+    }
+
+    /// Begin a new chunk: transcribe whatever the old one still held.
+    func restart() {
+        flush()
+    }
+
+    func stop() {
+        lock.lock()
+        stopped = true
+        closeFile()
+        for url in uploadURLs { try? FileManager.default.removeItem(at: url) }
+        uploadURLs.removeAll()
+        lock.unlock()
+    }
+
+    /// Close the current WAV and queue it for the serial uploader (no-op on an empty chunk).
+    private func flush() {
+        lock.lock()
+        guard !stopped else { lock.unlock(); return }
+        closeFile()
+        let pending = !uploadURLs.isEmpty
+        lock.unlock()
+        if pending { pumpUploads() }
+    }
+
+    private func openFile(sampleRate rate: Double) {
+        let settings: [String: Any] = [
+            AVFormatIDKey: kAudioFormatLinearPCM,
+            AVSampleRateKey: rate,
+            AVNumberOfChannelsKey: 1,
+            AVLinearPCMBitDepthKey: 16,
+            AVLinearPCMIsFloatKey: false,
+            AVLinearPCMIsBigEndianKey: false,
+        ]
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("macdub-asr-\(UUID().uuidString).wav")
+        do {
+            file = try AVAudioFile(forWriting: url, settings: settings)
+            framesWritten = 0
+            sampleRate = rate
+            fileURL = url
+        } catch {
+            Log.speech.error("ASR chunk create failed: \(error.localizedDescription, privacy: .public)")
+            file = nil
+        }
+    }
+
+    private var fileURL: URL?
+
+    private func closeFile() {
+        // Callers hold `lock`. The URL joins the queue; the file handle is released.
+        if let url = fileURL { uploadURLs.append(url) }
+        file = nil
+        fileURL = nil
+    }
+
+    /// One chunk in flight at a time, oldest first, so transcripts stay in speech order.
+    private func pumpUploads() {
+        lock.lock()
+        guard !uploading, let url = uploadURLs.first, !stopped else { lock.unlock(); return }
+        uploading = true
+        uploadURLs.removeFirst()
+        let lang = language
+        lock.unlock()
+
+        var request = URLRequest(url: Self.serverURL.appendingPathComponent("v1/audio/transcriptions"))
+        request.httpMethod = "POST"
+        request.timeoutInterval = 15
+        let boundary = "macdub-\(UUID().uuidString)"
+        request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        request.httpBody = multipartBody(boundary: boundary, wav: url, language: lang)
+
+        URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
+            var text: String?
+            if error == nil, let data,
+               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                text = json["text"] as? String
+            }
+            if error != nil {
+                Log.speech.error("ASR request failed: \(error!.localizedDescription, privacy: .public)")
+            } else if text == nil {
+                Log.speech.error("ASR unexpected response: HTTP \((response as? HTTPURLResponse)?.statusCode ?? 0, privacy: .public)")
+            }
+            try? FileManager.default.removeItem(at: url)
+
+            if let text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                self?.onTranscript?(text, true)
+            }
+            guard let self else { return }
+            self.lock.lock()
+            self.uploading = false
+            let more = !self.uploadURLs.isEmpty && !self.stopped
+            self.lock.unlock()
+            if more { self.pumpUploads() }
+        }.resume()
+    }
+
+    private func multipartBody(boundary: String, wav url: URL, language lang: String) -> Data {
+        let wavData = (try? Data(contentsOf: url)) ?? Data()
+        var body = Data()
+        let head = "--\(boundary)\r\nContent-Disposition: form-data; name=\"file\"; filename=\"\(url.lastPathComponent)\"\r\nContent-Type: audio/wav\r\n\r\n".data(using: .utf8)!
+        let modelPart = "--\(boundary)\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nqwen3-asr\r\n".data(using: .utf8)!
+        let languagePart = "--\(boundary)\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\n\(lang)\r\n".data(using: .utf8)!
+        let closing = "--\(boundary)--\r\n".data(using: .utf8)!
+        body.append(head)
+        body.append(wavData)
+        body.append("\r\n".data(using: .utf8)!)
+        body.append(modelPart)
+        body.append(languagePart)
+        body.append(closing)
+        return body
     }
 }

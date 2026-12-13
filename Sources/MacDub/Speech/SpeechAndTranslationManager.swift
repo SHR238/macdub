@@ -164,6 +164,9 @@ final class SpeechAndTranslationManager: NSObject, @unchecked Sendable {
 
     private func makeEngine(_ kind: RecognitionEngineKind, locale: Locale) throws -> RecognitionEngine {
         var engine: RecognitionEngine = SFSpeechEngine()
+        if kind == .llama {
+            engine = RemoteASREngine()
+        }
         #if compiler(>=6.2)
         if kind == .analyzer, #available(macOS 26.0, *) {
             let analyzer = SpeechAnalyzerEngine()

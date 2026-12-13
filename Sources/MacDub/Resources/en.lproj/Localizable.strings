@@ -253,6 +253,7 @@
 "Automation" = "Automation";
 "Recognition" = "Recognition";
 "Languages are chosen on the Dubbing screen." = "Languages are chosen on the Dubbing screen.";
+"Qwen3-ASR · local server (experimental)" = "Qwen3-ASR · local server (experimental)";
 "Voice engine" = "Voice engine";
 "System voices" = "System voices";
 "Qwen3-TTS · local" = "Qwen3-TTS · local";

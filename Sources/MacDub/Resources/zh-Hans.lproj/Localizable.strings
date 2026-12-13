@@ -253,6 +253,7 @@
 "Automation" = "自动化";
 "Recognition" = "识别";
 "Languages are chosen on the Dubbing screen." = "语言在\"配音\"页面选择。";
+"Qwen3-ASR · local server (experimental)" = "Qwen3-ASR · 本地服务（实验性）";
 "Voice engine" = "语音引擎";
 "System voices" = "系统语音";
 "Qwen3-TTS · local" = "Qwen3-TTS · 本地";
