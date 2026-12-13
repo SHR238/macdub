@@ -1,13 +1,17 @@
 import Foundation
 import SwiftUI
 import Translation
+import MacDubCore
 
-/// Bridges the pipeline to Apple's `Translation` framework.
+/// Bridges the pipeline to a translation engine.
 ///
-/// `TranslationSession` is only obtainable through the SwiftUI `.translationTask` modifier and
-/// is valid only while that modifier's closure is running. So `TranslationHostView` (an invisible
-/// view in the main window) calls `run(session:)` and keeps it alive as a job loop; the rest of
-/// the app just calls `translate(_:)`.
+/// Apple's `Translation` framework: `TranslationSession` is only obtainable through the SwiftUI
+/// `.translationTask` modifier and is valid only while that modifier's closure is running. So
+/// `TranslationHostView` (an invisible view in the main window) calls `run(session:)` and keeps
+/// it alive as a job loop; the rest of the app just calls `translate(_:)`.
+///
+/// Hy-MT3: the local Ollama model on :11434, with the system prompt and glossary read from
+/// editable files under ~/.macdub on every sentence (edits apply to the next sentence).
 @MainActor
 final class TranslationBridge: ObservableObject {
     enum Status: Equatable {
@@ -16,6 +20,14 @@ final class TranslationBridge: ObservableObject {
         case ready
         case unavailable(String)
     }
+
+    enum Engine {
+        case apple
+        case hymt3
+    }
+
+    /// Which engine `translate(_:)` uses; set from Settings before each session starts.
+    var engine: Engine = .hymt3
 
     /// Bound by `TranslationHostView`. Changing it restarts the session.
     @Published var configuration: TranslationSession.Configuration?
@@ -48,6 +60,7 @@ final class TranslationBridge: ObservableObject {
     }
 
     func translate(_ text: String) async throws -> String {
+        if engine == .hymt3 { return try await translateWithHyMT3(text) }
         if case .unavailable(let msg) = status { throw MacDubError.translationFailed(msg) }
         return try await withCheckedThrowingContinuation { cont in
             enqueue(Job(text: text) { cont.resume(with: $0) })
@@ -58,6 +71,73 @@ final class TranslationBridge: ObservableObject {
         let jobs = pending
         pending.removeAll()
         for job in jobs { job.completion(.failure(CancellationError())) }
+    }
+
+    // MARK: Hy-MT3 (local Ollama on :11434)
+
+    /// System prompt and glossary live in editable files under ~/.macdub; re-read per sentence
+    /// so hand edits apply to the next sentence without a rebuild or restart.
+    static let hyMT3SystemPromptURL = MacDubPaths.dataDirectory.appendingPathComponent("hy-mt3-system.txt")
+    static let hyMT3GlossaryURL = MacDubPaths.dataDirectory.appendingPathComponent("hy-mt3-glossary.txt")
+
+    static let defaultHyMT3SystemPrompt = """
+    你现在是翻译小助手。你此时的工作环境为：输入的信息是对话者说的内容，输出为内容连贯、逻辑合理、且最小限度调整原句的一句一句流利的中文。你输出的内容将会以语音的方式播放给用户。禁止私自替换对话者说的内容。
+    """
+
+    static let defaultHyMT3Glossary = """
+    agents → 智能体
+    shipped → 交付
+    PRs → PR
+    tailwind → 利好
+    robotaxi → Robotaxi（无人出租车）
+    """
+
+    /// Writes the two editable prompt files with their defaults on first launch.
+    static func installHyMT3PromptFiles() {
+        let fm = FileManager.default
+        try? fm.createDirectory(at: MacDubPaths.dataDirectory, withIntermediateDirectories: true)
+        if !fm.fileExists(atPath: hyMT3SystemPromptURL.path) {
+            try? defaultHyMT3SystemPrompt.write(to: hyMT3SystemPromptURL, atomically: true, encoding: .utf8)
+        }
+        if !fm.fileExists(atPath: hyMT3GlossaryURL.path) {
+            try? defaultHyMT3Glossary.write(to: hyMT3GlossaryURL, atomically: true, encoding: .utf8)
+        }
+    }
+
+    /// Prompt + glossary lines, as sent to the model ("术语表" block omitted when the file is empty).
+    private func hyMT3SystemPrompt() -> String {
+        let prompt = (try? String(contentsOf: Self.hyMT3SystemPromptURL, encoding: .utf8))?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? Self.defaultHyMT3SystemPrompt
+        guard let glossary = (try? String(contentsOf: Self.hyMT3GlossaryURL, encoding: .utf8))?
+            .trimmingCharacters(in: .whitespacesAndNewlines), !glossary.isEmpty else { return prompt }
+        return prompt + "\n\n术语表（必须遵守）：\n" + glossary
+    }
+
+    private func translateWithHyMT3(_ text: String) async throws -> String {
+        var request = URLRequest(url: LocalLLM.ollamaBase.appendingPathComponent("api/generate"))
+        request.httpMethod = "POST"
+        request.timeoutInterval = 15
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let body: [String: Any] = [
+            "model": "hy-mt3",
+            "system": hyMT3SystemPrompt(),
+            "prompt": text,
+            "stream": false,
+            // keep_alive -1 keeps the model resident; num_ctx bounds the KV cache (GGUF default is 128K).
+            "keep_alive": -1,
+            "options": ["num_ctx": 4096],
+        ]
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        let (data, response) = try await URLSession.shared.data(for: request)
+        if let http = response as? HTTPURLResponse, http.statusCode != 200 {
+            throw MacDubError.translationFailed("Ollama HTTP \(http.statusCode)")
+        }
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let translated = (json["response"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !translated.isEmpty else {
+            throw MacDubError.translationFailed(String(data: data, encoding: .utf8) ?? "unexpected Ollama response")
+        }
+        return translated
     }
 
     // MARK: Session loop (called by TranslationHostView)

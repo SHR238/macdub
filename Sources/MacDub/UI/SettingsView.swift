@@ -248,17 +248,26 @@ private struct SpeechSettingsTab: View {
                 .disabled(state.phase != .idle)
             }
             Section("Translation") {
-                switch state.capabilities.translationStatus {
-                case .installed: Label("Model installed · offline", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
-                case .supported:
-                    HStack {
-                        Label("Model not downloaded yet (one-time download).", systemImage: "arrow.down.circle.fill").foregroundStyle(.orange)
-                        Spacer()
-                        Button("Prepare translation") { state.prepareTranslation() }
+                Picker("Translation engine", selection: settings.binding(\.translationEngine)) {
+                    Text("Apple · built-in").tag("apple")
+                    Text("Hy-MT3 · local (Ollama)").tag("hymt3")
+                }
+                .disabled(state.phase != .idle)
+                Text("Hy-MT3 needs Ollama running with the hy-mt3 model (port 11434). Prompt and glossary: ~/.macdub/hy-mt3-system.txt and ~/.macdub/hy-mt3-glossary.txt (edits apply to the next sentence).")
+                    .font(.caption).foregroundStyle(.secondary)
+                if settings.translationEngine == "apple" {
+                    switch state.capabilities.translationStatus {
+                    case .installed: Label("Model installed · offline", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+                    case .supported:
+                        HStack {
+                            Label("Model not downloaded yet (one-time download).", systemImage: "arrow.down.circle.fill").foregroundStyle(.orange)
+                            Spacer()
+                            Button("Prepare translation") { state.prepareTranslation() }
+                        }
+                    case .unsupported: Label("This language pair is not supported.", systemImage: "xmark.circle.fill").foregroundStyle(.red)
+                    case .none: Text("Checking…").foregroundStyle(.secondary)
+                    @unknown default: EmptyView()
                     }
-                case .unsupported: Label("This language pair is not supported.", systemImage: "xmark.circle.fill").foregroundStyle(.red)
-                case .none: Text("Checking…").foregroundStyle(.secondary)
-                @unknown default: EmptyView()
                 }
                 Text("Languages are chosen on the Dubbing screen.").font(.caption).foregroundStyle(.secondary)
             }

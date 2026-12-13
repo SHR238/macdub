@@ -130,6 +130,7 @@ final class AppState: ObservableObject {
         configureHotKeys()
         configureMCPHTTP()
         MCPInstaller.recordAppLocation()
+        TranslationBridge.installHyMT3PromptFiles()
         MacDubPaths.migrateLegacyDirectory()
         MacDubPaths.removeStrayPartFiles()
         sessions = SessionStore.list()
@@ -590,6 +591,7 @@ final class AppState: ObservableObject {
 
     /// Configures the translation session for the current pair and triggers the model download UI.
     func prepareTranslation() {
+        translation.engine = settings.translationEngine == "apple" ? .apple : .hymt3
         translation.configure(source: sourceLanguageForTranslation, target: settings.targetLanguage)
         translation.prepare()
         Task {
@@ -926,6 +928,7 @@ final class AppState: ObservableObject {
                 throw MacDubError.translationUnsupported(source: sourceLanguageForTranslation.minimalIdentifier,
                                                          target: settings.targetLanguageID)
             }
+            translation.engine = settings.translationEngine == "apple" ? .apple : .hymt3
             translation.configure(source: sourceLanguageForTranslation, target: settings.targetLanguage)
 
             // 3. Voice

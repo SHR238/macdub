@@ -253,6 +253,10 @@
 "Automation" = "自动化";
 "Recognition" = "识别";
 "Languages are chosen on the Dubbing screen." = "语言在\"配音\"页面选择。";
+"Translation engine" = "翻译引擎";
+"Apple · built-in" = "Apple · 系统内置";
+"Hy-MT3 · local (Ollama)" = "Hy-MT3 · 本地（Ollama）";
+"Hy-MT3 needs Ollama running with the hy-mt3 model (port 11434). Prompt and glossary: ~/.macdub/hy-mt3-system.txt and ~/.macdub/hy-mt3-glossary.txt (edits apply to the next sentence)." = "Hy-MT3 需要本机 Ollama 已加载 hy-mt3 模型（端口 11434）。提示词与术语表：~/.macdub/hy-mt3-system.txt 和 ~/.macdub/hy-mt3-glossary.txt（修改后下一句生效）。";
 "Playback" = "播放";
 "Keeping up" = "进度追赶";
 "Transcript" = "转写文稿";

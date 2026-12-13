@@ -124,6 +124,11 @@ struct QuickSettingsView: View {
 
     private var settings: Settings { state.settings }
 
+    // The pill window resizes live while these sliders drag and the popover chases its
+    // anchor button, jittering. Stage the value locally and commit when the drag ends.
+    @State private var pendingPillWidth = 0.0
+    @State private var pendingPillFontSize = 0.0
+
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             Toggle("Speak translation", isOn: settings.binding(\.speakTranslation))
@@ -158,10 +163,14 @@ struct QuickSettingsView: View {
             Divider()
             Stepper("Lines: \(settings.pillLines)", value: settings.binding(\.pillLines), in: 1...6)
             LabeledContent("Width") {
-                Slider(value: settings.binding(\.pillWidth), in: 520...1400, step: 20)
+                Slider(value: $pendingPillWidth, in: 520...1400, step: 20) { editing in
+                    if !editing { settings.pillWidth = pendingPillWidth }
+                }
             }
             LabeledContent("Text size") {
-                Slider(value: settings.binding(\.pillFontSize), in: 14...34, step: 1)
+                Slider(value: $pendingPillFontSize, in: 14...34, step: 1) { editing in
+                    if !editing { settings.pillFontSize = pendingPillFontSize }
+                }
             }
 
             Divider()
@@ -175,5 +184,9 @@ struct QuickSettingsView: View {
         .controlSize(.small)
         .padding(14)
         .frame(width: 340)
+        .onAppear {
+            pendingPillWidth = settings.pillWidth
+            pendingPillFontSize = settings.pillFontSize
+        }
     }
 }
