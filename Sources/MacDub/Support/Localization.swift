@@ -20,6 +20,7 @@ enum InterfaceLanguage: String, CaseIterable, Identifiable {
     case english = "en"
     case spanish = "es"
     case portuguese = "pt-BR"
+    case chinese = "zh-Hans"
 
     var id: String { rawValue }
 
@@ -29,6 +30,7 @@ enum InterfaceLanguage: String, CaseIterable, Identifiable {
         case .english: return "English"
         case .spanish: return "Español"
         case .portuguese: return "Português (Brasil)"
+        case .chinese: return "简体中文"
         }
     }
 
