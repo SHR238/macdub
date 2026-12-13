@@ -283,13 +283,23 @@ private struct VoiceSettingsTab: View {
     var body: some View {
         Form {
             Section("Voice") {
-                HStack {
-                    VoicePickerView(voices: state.voices, selection: settings.binding(\.voiceIdentifier)).equatable()
-                    Button { state.reloadVoices() } label: { Image(systemName: "arrow.clockwise") }
-                        .iconButtonHelp("Reload the voice list after downloading voices in System Settings")
+                Picker("Voice engine", selection: settings.binding(\.ttsEngine)) {
+                    Text("System voices").tag("apple")
+                    Text("Qwen3-TTS · local").tag("mlx")
                 }
-                Text("👤 Personal Voice · 🟢 Premium · 🟡 Enhanced · ⚪ Compact · ⚫ Novelty. Download Enhanced/Premium voices in System Settings; Siri voices are reserved by Apple and never appear here.")
-                    .font(.caption).foregroundStyle(.secondary)
+                .disabled(state.phase != .idle)
+                if settings.ttsEngine == "apple" {
+                    HStack {
+                        VoicePickerView(voices: state.voices, selection: settings.binding(\.voiceIdentifier)).equatable()
+                        Button { state.reloadVoices() } label: { Image(systemName: "arrow.clockwise") }
+                            .iconButtonHelp("Reload the voice list after downloading voices in System Settings")
+                    }
+                    Text("👤 Personal Voice · 🟢 Premium · 🟡 Enhanced · ⚪ Compact · ⚫ Novelty. Download Enhanced/Premium voices in System Settings; Siri voices are reserved by Apple and never appear here.")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else {
+                    Text("Qwen3-TTS needs the mlx-audio server on port 8642 (voice: Chelsie). Word highlighting and the catch-up speed-up don't apply to it.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 HStack {
                     Button("Test voice") { state.testVoice() }
                     Button("Manage voices…") { SystemSettings.open(SystemSettings.spokenContent) }

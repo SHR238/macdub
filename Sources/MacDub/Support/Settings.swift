@@ -40,6 +40,8 @@ final class Settings: ObservableObject {
     @Published var recognitionEngine: String { didSet { defaults.set(recognitionEngine, forKey: "recognitionEngine") } }
     /// Translation engine: "apple" (Translation framework) or "hymt3" (local Ollama hy-mt3).
     @Published var translationEngine: String { didSet { defaults.set(translationEngine, forKey: "translationEngine") } }
+    /// Voice engine: "apple" (system voices) or "mlx" (local Qwen3-TTS server on :8642).
+    @Published var ttsEngine: String { didSet { defaults.set(ttsEngine, forKey: "ttsEngine") } }
     /// Seconds of silence from the captured app before MacDub reacts (0 = never).
     @Published var silenceTimeout: Double { didSet { defaults.set(silenceTimeout, forKey: "silenceTimeout") } }
     /// Stop dubbing when the silence timeout elapses (otherwise just show a notice).
@@ -95,6 +97,7 @@ final class Settings: ObservableObject {
         interfaceLanguage = defaults.string(forKey: "interfaceLanguage") ?? "system"
         recognitionEngine = defaults.string(forKey: "recognitionEngine") ?? "auto"
         translationEngine = defaults.string(forKey: "translationEngine") ?? "hymt3"
+        ttsEngine = defaults.string(forKey: "ttsEngine") ?? "mlx"
         silenceTimeout = defaults.object(forKey: "silenceTimeout") as? Double ?? 30
         stopOnSilence = defaults.object(forKey: "stopOnSilence") as? Bool ?? false
         globalHotKeys = defaults.object(forKey: "globalHotKeys") as? Bool ?? true

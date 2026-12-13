@@ -2,12 +2,20 @@ import MacDubCore
 import Foundation
 import AVFAudio
 
-/// Stage 3 of the pipeline: speaks translated segments with a system voice.
+/// Stage 3 of the pipeline: speaks translated segments.
 ///
-/// `AVSpeechSynthesizer` already serializes utterances, so sentences never overlap. What we add
-/// is backlog management: when the dub falls behind the video, utterances are spoken faster
-/// (up to `catchUpBoost`), and beyond `maxBacklog` the oldest queued sentences are skipped.
+/// Apple path: `AVSpeechSynthesizer` already serializes utterances, so sentences never overlap.
+/// What we add is backlog management: when the dub falls behind the video, utterances are spoken
+/// faster (up to `catchUpBoost`), and beyond `maxBacklog` the oldest queued sentences are skipped.
+///
+/// MLX path: the local Qwen3-TTS server (mlx-audio on :8642) synthesizes one sentence per HTTP
+/// request; a serial job queue keeps sentence order. No word-level timing from the server, so
+/// karaoke highlighting and the catch-up rate boost do not apply on this path.
 final class VoiceSynthesisManager: NSObject {
+    /// "apple" (AVSpeechSynthesizer) or "mlx" (local Qwen3-TTS server).
+    var engine = "apple" {
+        didSet { if engine == "mlx" { resolveMLXModel() } }
+    }
     /// Voice identifier (`AVSpeechSynthesisVoice.identifier`). Falls back to `language`.
     var voiceIdentifier: String?
     /// BCP-47 language used when `voiceIdentifier` is nil or invalid.
@@ -35,6 +43,23 @@ final class VoiceSynthesisManager: NSObject {
     private let synthesizer = AVSpeechSynthesizer()
     private var queued: [AVSpeechUtterance] = []
     private var segmentIDs: [ObjectIdentifier: UUID] = [:]
+
+    // MARK: MLX (local Qwen3-TTS server)
+
+    static let mlxServerURL = URL(string: "http://127.0.0.1:8642")!
+    /// Qwen3-TTS CustomVoice preset used for every sentence.
+    static let mlxVoice = "Chelsie"
+    /// One sentence waiting for (or being) synthesized/played on the MLX path.
+    private struct MLXJob {
+        let text: String
+        let segmentID: UUID?
+    }
+    private var mlxQueue: [MLXJob] = []
+    /// The serial worker is busy (synthesizing or playing); the head job left `mlxQueue`.
+    private var mlxPlaying = false
+    private var mlxPlayer: AVAudioPlayer?
+    /// Model id from the server's /v1/models (the full local path it was started with).
+    private var mlxModelID: String?
 
     override init() {
         super.init()
@@ -106,7 +131,7 @@ final class VoiceSynthesisManager: NSObject {
 
     // MARK: Speaking
 
-    var backlog: Int { queued.count }
+    var backlog: Int { queued.count + mlxQueue.count + (mlxPlaying ? 1 : 0) }
 
     /// Speech rate for a new utterance given how many are already queued (see `SpeechRate.catchUp`).
     static func catchUpRate(base: Float, backlog: Int, boost: Float, maxFactor: Float) -> Float {
@@ -117,6 +142,11 @@ final class VoiceSynthesisManager: NSObject {
     func speak(_ text: String, segmentID: UUID? = nil) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+
+        if engine == "mlx" {
+            enqueueMLX(trimmed, segmentID: segmentID)
+            return
+        }
 
         if maxBacklog > 0, queued.count >= maxBacklog {
             // Too far behind: drop everything not yet started, keep only the most recent.
@@ -138,6 +168,12 @@ final class VoiceSynthesisManager: NSObject {
 
     /// Cancel queued utterances but let the current one finish.
     func skipBacklog() {
+        if !mlxQueue.isEmpty {
+            // Too far behind: drop everything not yet playing, keep the one speaking.
+            Log.voice.notice("Skipping \(self.mlxQueue.count) queued Qwen3-TTS sentences")
+            mlxQueue.removeAll()
+            notifyBacklog()
+        }
         guard queued.count > 1 else { return }
         let current = synthesizer.isSpeaking ? queued.first : nil
         synthesizer.stopSpeaking(at: .word)
@@ -160,6 +196,10 @@ final class VoiceSynthesisManager: NSObject {
     func stop() {
         synthesizer.stopSpeaking(at: .immediate)
         queued.removeAll()
+        mlxQueue.removeAll()
+        mlxPlayer?.stop()
+        mlxPlayer = nil
+        mlxPlaying = false
         notifyBacklog()
         DispatchQueue.main.async { self.onSpeaking?(nil) }
     }
@@ -171,8 +211,109 @@ final class VoiceSynthesisManager: NSObject {
     }
 
     private func notifyBacklog() {
-        let n = queued.count
+        let n = backlog
         DispatchQueue.main.async { self.onBacklogChanged?(n) }
+    }
+
+    // MARK: MLX speaking
+
+    /// Asks the server for its model id once, so the app works with whatever path it was
+    /// started with (no hardcoded model path).
+    private func resolveMLXModel() {
+        guard mlxModelID == nil else { return }
+        URLSession.shared.dataTask(with: Self.mlxServerURL.appendingPathComponent("v1/models")) { [weak self] data, _, error in
+            guard let data, error == nil,
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let id = ((json["data"] as? [[String: Any]])?.first)?["id"] as? String else {
+                Log.voice.error("Qwen3-TTS server not answering on :8642 (\(error?.localizedDescription ?? "no model", privacy: .public))")
+                return
+            }
+            DispatchQueue.main.async {
+                self?.mlxModelID = id
+                Log.voice.info("Qwen3-TTS model: \(id, privacy: .public)")
+            }
+        }.resume()
+    }
+
+    private func enqueueMLX(_ text: String, segmentID: UUID?) {
+        if maxBacklog > 0, backlog >= maxBacklog {
+            Log.voice.notice("MLX backlog \(self.backlog) ≥ \(self.maxBacklog); skipping queued sentences")
+            mlxQueue.removeAll()
+        }
+        mlxQueue.append(MLXJob(text: text, segmentID: segmentID))
+        notifyBacklog()
+        pumpMLX()
+    }
+
+    /// Serial worker: one sentence synthesizing or playing at a time, in order.
+    private func pumpMLX() {
+        guard !mlxPlaying, !mlxQueue.isEmpty else { return }
+        guard let model = mlxModelID else {
+            Log.voice.error("Qwen3-TTS model id not resolved yet; sentence lost")
+            mlxQueue.removeAll()
+            notifyBacklog()
+            return
+        }
+        let job = mlxQueue.removeFirst()
+        mlxPlaying = true
+        notifyBacklog()
+
+        var request = URLRequest(url: Self.mlxServerURL.appendingPathComponent("v1/audio/speech"))
+        request.httpMethod = "POST"
+        request.timeoutInterval = 30
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try? JSONSerialization.data(withJSONObject: [
+            "model": model, "input": job.text,
+            "voice": Self.mlxVoice, "response_format": "wav",
+        ])
+        URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                guard error == nil, let data = data, !data.isEmpty,
+                      (response as? HTTPURLResponse)?.statusCode == 200 else {
+                    let reason = error?.localizedDescription ?? "HTTP \((response as? HTTPURLResponse)?.statusCode ?? 0)"
+                    Log.voice.error("Qwen3-TTS failed: \(reason, privacy: .public)")
+                    self.mlxDidFinish()
+                    return
+                }
+                self.playMLX(data, job: job)
+            }
+        }.resume()
+    }
+
+    private func playMLX(_ data: Data, job: MLXJob) {
+        do {
+            let player = try AVAudioPlayer(data: data)  // RIFF header identifies the WAV
+            player.volume = volume
+            player.delegate = self
+            mlxPlayer = player
+            onSpeaking?(job.text)
+            if let id = job.segmentID { onSegmentStarted?(id) }
+            player.play()
+        } catch {
+            Log.voice.error("Qwen3-TTS audio failed: \(error.localizedDescription, privacy: .public)")
+            mlxDidFinish()
+        }
+    }
+
+    private func mlxDidFinish() {
+        mlxPlayer?.stop()
+        mlxPlayer = nil
+        mlxPlaying = false
+        if mlxQueue.isEmpty {
+            onSpeaking?(nil)
+        } else {
+            pumpMLX()
+        }
+        notifyBacklog()
+    }
+}
+
+extension VoiceSynthesisManager: AVAudioPlayerDelegate {
+    func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        DispatchQueue.main.async {
+            if player === self.mlxPlayer { self.mlxDidFinish() }
+        }
     }
 }
 

@@ -1222,6 +1222,7 @@ final class AppState: ObservableObject {
     }
 
     private func applyVoiceSettings() {
+        voice.engine = settings.ttsEngine
         voice.voiceIdentifier = settings.voiceIdentifier.isEmpty ? nil : settings.voiceIdentifier
         voice.language = voices.first?.language ?? settings.targetLanguageID
         voice.rate = Float(settings.speechRate)
