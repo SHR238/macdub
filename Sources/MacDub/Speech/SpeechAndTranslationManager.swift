@@ -390,8 +390,16 @@ final class SpeechAndTranslationManager: NSObject, @unchecked Sendable {
         if finishingRuns.isEmpty { send(text) } else { heldSegments.append(text) }
     }
 
+    /// Text of the last sent segment. SpeechAnalyzer's fast finals occasionally repeat a
+    /// sentence's tail in the next final; an exactly repeated *neighbour* is the model
+    /// stuttering, not the speaker, so it is dropped once.
+    private var lastSentText = ""
+
     private func send(_ text: String) {
-        var segment = Segment(original: text)
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != lastSentText else { return }
+        lastSentText = trimmed
+        var segment = Segment(original: trimmed)
         // Trace ①: first sound of the burst this sentence came from (first sentence of a
         // burst only — the next sentence of the same burst gets nil).
         soundLock.lock()
